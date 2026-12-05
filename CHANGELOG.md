@@ -14,6 +14,13 @@
   不记录 readAt / 任何路径都算）各失败 1 例，隔离副本按字节恢复。
 * 依赖宿主事件 `tools/pre-execute`（`exec.name` / `exec.arguments.file_path`，与宿主自己的文件工具检查同一字段）；
   若某版本不提供该事件，行为退化为 0.4.4 的 3 次重发，不会出错。
+* **已发布**（2026-12-06）：0.4.4 与 0.4.5 都已上 npm（`latest` 现在指向 0.4.5），tag `v0.4.4` → `b75eec2`、
+  `v0.4.5` → `2037424`，各 11 文件。0.4.5 的读档检测**已在真实宿主验证**：01:40:20
+  `the note for fold #1 … was read; the activation stops repeating`，state 落了 `readAt`，说明
+  `tools/pre-execute` 在 profile 作用域可用。0.4.4 的重发路径未实机覆盖（演练配置下折叠压不到准备点以下，
+  闸门不开），只有单测 + 变异证据。
+* 已知瑕疵：0.4.4 的 npm 元数据缺 `gitHead`（从 detached worktree 发布导致）；tarball 的 sha `1f0e85eb…`
+  与仓库 `b75eec2` 逐字节一致，可用 tag 追溯。
 
 ## 0.4.4
 
