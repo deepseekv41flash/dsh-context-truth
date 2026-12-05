@@ -1727,6 +1727,76 @@ test('re-publishing the activation stops as soon as the next note is registered'
   assert.equal(handoffBlock(registered, agent), '', 'a registered note retires the old activation immediately')
 })
 
+test('a read of the note retires the repetition (no more "already read" prompts)', async (t) => {
+  // 重发的理由是"投递不可观测"，不是"注意力不够"。一旦宿主告诉我们模型真的 read 了
+  // 这个路径，再重复"先读档"就只会换来一句"我已经读过了"——所以立刻停。
+  const root = scratchRoot(t)
+  const { box, meter } = movableMeter(600000)
+  const logs = []
+  const agent = handoffAgent(handoffSession('session-read-note'))
+  const { ctx, registered } = stubContext({
+    meter,
+    logs,
+    compaction: { compactNow: () => Promise.resolve({ shadowedSeqs: [1] }) },
+  })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root, language: 'zh' })
+
+  const notePath = handoffPathFor(root, 'session-read-note', 1)
+  await requestStep(registered, agent, 1)
+  mkdirSync(join(root, 'session-read-note'), { recursive: true })
+  writeFileSync(notePath, `# note\n${'x'.repeat(400)}`, 'utf8')
+  const tool = registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME)
+  tool.execute({ path: notePath }, { agent })
+  await idleBoundary(registered, agent)
+  assert.match(handoffBlock(registered, agent), /唯一一次自动激活/, 'the block is waiting for the next request')
+
+  const hook = registered.listeners['tools/pre-execute']
+  assert.equal(typeof hook, 'function', 'the activation watches tool calls to see the read')
+  const seen = []
+  const decision = hook(
+    { agent, name: 'read', arguments: { file_path: notePath } },
+    () => { seen.push('next'); return 'allow' },
+  )
+  assert.equal(decision, 'allow', 'the hook must not change the decision')
+  assert.deepEqual(seen, ['next'], 'and must always continue the call')
+
+  const state = JSON.parse(readFileSync(join(root, 'session-read-note', HANDOFF_STATE_FILE), 'utf8'))
+  assert.ok(state.pending.readAt > 0, 'the read is recorded on the activation')
+
+  box.used = 100000
+  await requestStep(registered, agent, 2)
+  assert.equal(handoffBlock(registered, agent), '', 'a note that has been read is not re-prompted')
+})
+
+test('reading something else does not retire the activation', async (t) => {
+  const root = scratchRoot(t)
+  const { box, meter } = movableMeter(600000)
+  const agent = handoffAgent(handoffSession('session-read-other'))
+  const { ctx, registered } = stubContext({
+    meter,
+    compaction: { compactNow: () => Promise.resolve({ shadowedSeqs: [1] }) },
+  })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root, language: 'zh' })
+
+  const notePath = handoffPathFor(root, 'session-read-other', 1)
+  await requestStep(registered, agent, 1)
+  mkdirSync(join(root, 'session-read-other'), { recursive: true })
+  writeFileSync(notePath, `# note\n${'x'.repeat(400)}`, 'utf8')
+  writeFileSync(join(root, 'other.md'), 'unrelated', 'utf8')
+  const tool = registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME)
+  tool.execute({ path: notePath }, { agent })
+  await idleBoundary(registered, agent)
+
+  const hook = registered.listeners['tools/pre-execute']
+  hook({ agent, name: 'read', arguments: { file_path: join(root, 'other.md') } }, () => 'allow')
+  // 同一个路径，但不是 read（这里是 write）：没有证据就别停。
+  hook({ agent, name: 'write', arguments: { file_path: notePath, content: 'x' } }, () => 'allow')
+
+  box.used = 100000
+  await requestStep(registered, agent, 2)
+  assert.match(handoffBlock(registered, agent), /唯一一次自动激活/, 'the repetition continues without a read')
+})
+
 test('a round that starts while the fold is running gets the block, not a queued wake', async (t) => {
   // 折叠是秒级的摘要调用；目标续跑/别的会话的 session_call 可能在它跑完之前就开轮。
   // 那时再发 followup 只会把消息排到那一轮后面（实测 c5d0874b：晚 78 秒、排在 Objective 之后），
