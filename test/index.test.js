@@ -1683,11 +1683,48 @@ test('the activation rides runtime context, so a round opened by somebody else s
   assert.ok(wake.includes(notePath), 'the wake names the path')
   assert.doesNotMatch(wake, /不要重新推导/, 'the checklist must not be duplicated into the message')
 
-  // 谁开的那一轮先到，就在它的第一个请求里渲染；渲染过一次即退役。
-  // 折叠后读数下掉（真实折叠就是这样），所以这一轮也不该再出现准备提醒。
+  // 块是「每请求一次」而不是「每折叠一次」：激活消息本身可能根本没送到（宿主把
+  // running 期间的 followup 接进 next-turn 槽就丢了），所以同一个块在接下来几个请求里
+  // 继续发布，直到注册了新档或撞到 HANDOFF_ACTIVATION_REPUBLISH（3）为止。
+  // 折叠后读数下掉（真实折叠就是这样），所以这几轮也不该出现准备提醒。
   box.used = 100000
   await requestStep(registered, agent, 2)
-  assert.equal(handoffBlock(registered, agent), '', 'the activation block is one-shot')
+  assert.match(handoffBlock(registered, agent), /唯一一次自动激活/, 're-published for the next request (2/3)')
+  await requestStep(registered, agent, 2)
+  assert.match(handoffBlock(registered, agent), /唯一一次自动激活/, 're-published once more (3/3)')
+  await requestStep(registered, agent, 2)
+  assert.equal(handoffBlock(registered, agent), '', 'the cap stops the repetition')
+})
+
+test('re-publishing the activation stops as soon as the next note is registered', async (t) => {
+  // 重发的目的是"直到模型看见"，而不是"重发到上限"：一旦它写下下一份档（ready 有值），
+  // 旧的激活块就没有意义了，继续重发只是噪音。
+  const root = scratchRoot(t)
+  const { box, meter } = movableMeter(600000)
+  const agent = handoffAgent(handoffSession('session-republish-stop'))
+  const { ctx, registered } = stubContext({
+    meter,
+    compaction: { compactNow: () => Promise.resolve({ shadowedSeqs: [1] }) },
+  })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root, language: 'zh' })
+
+  await requestStep(registered, agent, 1)
+  mkdirSync(join(root, 'session-republish-stop'), { recursive: true })
+  const first = handoffPathFor(root, 'session-republish-stop', 1)
+  writeFileSync(first, `# note\n${'x'.repeat(400)}`, 'utf8')
+  const tool = registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME)
+  tool.execute({ path: first }, { agent })
+  await idleBoundary(registered, agent)
+  assert.equal(agent.followed.length, 1, 'the fold activated once')
+
+  // 折叠后读数下掉，写下一份档（002）并登记。
+  box.used = 100000
+  const second = handoffPathFor(root, 'session-republish-stop', 2)
+  writeFileSync(second, `# next\n${'y'.repeat(400)}`, 'utf8')
+  assert.match(tool.execute({ path: second }, { agent }), /已登记/)
+
+  await requestStep(registered, agent, 2)
+  assert.equal(handoffBlock(registered, agent), '', 'a registered note retires the old activation immediately')
 })
 
 test('a round that starts while the fold is running gets the block, not a queued wake', async (t) => {
