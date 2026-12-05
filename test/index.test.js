@@ -1690,6 +1690,48 @@ test('the activation rides runtime context, so a round opened by somebody else s
   assert.equal(handoffBlock(registered, agent), '', 'the activation block is one-shot')
 })
 
+test('a round that starts while the fold is running gets the block, not a queued wake', async (t) => {
+  // 折叠是秒级的摘要调用；目标续跑/别的会话的 session_call 可能在它跑完之前就开轮。
+  // 那时再发 followup 只会把消息排到那一轮后面（实测 c5d0874b：晚 78 秒、排在 Objective 之后），
+  // 所以：块照发（该轮下一个请求就会渲染），唤醒不发、也不占预算。
+  const root = scratchRoot(t)
+  const { meter } = movableMeter(600000)
+  let release
+  const agent = handoffAgent(handoffSession('session-race'))
+  const { ctx, registered } = stubContext({
+    meter,
+    compaction: {
+      compactNow: () => new Promise((resolve) => { release = () => resolve({ shadowedSeqs: [1] }) }),
+    },
+  })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root, language: 'zh' })
+
+  const notePath = handoffPathFor(root, 'session-race', 1)
+  await requestStep(registered, agent, 1)
+  mkdirSync(join(root, 'session-race'), { recursive: true })
+  writeFileSync(notePath, `# note\n${'x'.repeat(400)}`, 'utf8')
+  const tool = registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME)
+  tool.execute({ path: notePath }, { agent })
+
+  // 折叠开始（挂在 compactNow 上），此时另一轮先到了。
+  registered.listeners['agent/status']({ agent, status: 'idle' })
+  await tick()
+  registered.listeners['agent/status']({ agent, status: 'running' })
+  await tick()
+
+  release()
+  await tick()
+  await tick()
+  await tick()
+
+  assert.equal(agent.followed.length, 0, 'no wake is queued behind a round that already started')
+  const state = JSON.parse(readFileSync(join(root, 'session-race', HANDOFF_STATE_FILE), 'utf8'))
+  assert.equal(state.foldNo, 1, 'the fold is still recorded')
+  assert.ok(state.pending !== null && state.pending.deliveredAt !== null, 'the activation counts as delivered')
+  assert.equal(state.pending.attempts, 0, 'no wake attempt was spent')
+  assert.match(handoffBlock(registered, agent), /交接式折叠 · 激活/, 'the block waits for that round\'s next request')
+})
+
 test('a round that ends past the prep point wakes one reminder turn, bounded by the budget', async (t) => {
   const root = scratchRoot(t)
   const { box, meter } = movableMeter(600000)
