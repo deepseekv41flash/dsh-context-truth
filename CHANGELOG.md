@@ -19,6 +19,9 @@
   即使消息丢了，块也会在后续请求里再出现，模型仍然会看到"先读档再继续"。
 * 测试：88（新增 2 条：重发 1→3 且到上限即停；登记新档后立刻停止）。四处变异
   （去掉准备点门 / 去掉上限 / 去掉 ready 门 / 投递不计首发布）分别失败 2 / 1 / 1 / 1 例，隔离副本按字节恢复。
+* 上游已报：`deepseek-ai/deepseek-harness` Discussions **#14989**（该仓库不开 issue，只能走 Discussions）。
+  报告含两处 `agent/inbox/spliced` 证据、按 fold 编号核对出 0 处真消息的方法、以及三条诉求
+  （文档化 best-effort / 让 splice 熬过 drain / 给 `followup` 一个投递回执）。
 
 ## 0.4.3
 
