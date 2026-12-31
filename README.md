@@ -8,7 +8,7 @@
 
 > 让模型知道自己**真实的**上下文占用——每轮由宿主实测回填，并且不让"上下文快用完了"这句错话被压缩摘要继承下去。
 
-DSH（DeepSeek Harness）插件 · 单一 peer 依赖（宿主自带的 `schemastery`）· 需要宿主服务 `tokenMeter` 与 `compaction`（标准部署的 `dsh-base` 自带）· handoff 模式下 1 个工具（`handoff_ready`）· 1 个客户端设置卡片 · 免构建 · MIT
+DSH（DeepSeek Harness）插件 · 单一 peer 依赖（宿主自带的 `schemastery`）· 需要宿主服务 `systemPrompt`、`tokenMeter`、`std:timer`（DSH ≥ 0.4.0-rc.1，用于定时清扫）与 `compaction`（标准部署的 `dsh-base` 自带）· handoff 模式下 1 个工具（`handoff_ready`）· 1 个客户端设置卡片 · 免构建 · MIT
 
 ---
 
@@ -174,8 +174,24 @@ this in as few commands as possible, then a short answer."。数字它读对了�
 提醒会一直等人类开口——实测踩过）。唤醒消息只有**一行**（点明交接档路径），完整清单由 `prepare` 在
 唤醒轮的**同一个请求**里重新发布到 runtime context 的 handoff 块——所以会话里不会出现整段提醒的用户消息；
 如果唤醒轮开始时读数已回落到准备点以下（例如宿主先折了），就只保留那一行并在日志里说明原因。
+两条唤醒（准备唤醒、激活唤醒）都用 `followup` 投递一条 `UserMessage`，但 `source` 是
+`{ kind: 'context-truth', form: 'notice', summary }`（摘要如 `handoff fold #1 · read 001.handoff.md`），
+**不是** `{ kind: 'user' }`：宿主自己的插件（`dsh-tool-jobs`、`dsh-plan-mode` 等）与 `dsh-call-session` 的
+"插件消息"也是同一写法。`role` 仍是 `'user'`（能开一轮的 inbox 项只能是 UserMessage），但 UI 会把非 `user`
+来源的 user/message 渲染成「上下文注入」而不是用户气泡，宿主的"人类输入"路径（排队提交、steering、prompt
+history）也只看 `kind === 'user'`。模型侧内容不变：正文仍是一行唤醒，完整说明在 runtime context 块里。
 交接档是临时文件，下一次交接生成时回收旧的、7 天兜底清理；登记了档但没折成（引擎拒绝、被别的东西
 先折了）时不会激活，档保留。
+
+**外部压缩后的读档指针（0.5.0）。** 宿主也会在交接流程之外折叠窗口：模型切换（`compaction (model switch)`，
+按新模型的窗口计价）、步间压力、context-overflow 恢复，或手动 `/compact`。这类折叠没有预先写的档。实测
+（2026-12-16，session-dbc6228a）：从 `deepseek-flash` 切到 `gpt-6.3-astra` 时占用 551,698，**低于准备点**，
+插件没提醒过；压缩后降到 153,248，此后两个回合模型没有读过自己的 `055.handoff.md`。现在插件订阅
+`session/event` 里**成功的** `compaction/end`（不是自己的折叠、不是委派会话），把一条指针放进
+`context-truth:handoff` 块——`compaction/end` 在下一个请求的快照组装之前触发，所以**压缩后的第一个请求**就带
+「宿主压缩了本会话（不是交接流程），最近一份交接档仍是完整记录：<路径>，继续前先 read 它」。优先指向刚登记
+还没折成的那份新档（`state.ready`），否则指向最近一次已提交折叠的档；一份档都没有就不发。最多带 3 个请求；
+模型 `read` 到它就停；新的准备提醒真的发布、或本插件自己的折叠提交后清除。
 
 命令通道判定"折没折成"的依据是**宿主自己的返回形状**：`commands.execute()` 返回
 `CommandExecution = { commandId, result }`，所以要看 `execution.result.sourceEventSeq`。0.4.1 之前误读成
@@ -272,9 +288,14 @@ dsh plugin --profile web add dsh-context-truth
 本包带 `dsh.bundle.patch`，作为 bundle 列进 profile 的 `dsh.profile.bundles` 也会自动装配。
 **不需要构建**：`lib/index.js` 同时是源码和产物。
 
-**宿主要求**：`inject = ['systemPrompt', 'tokenMeter']` —— **两个**。`compaction` 是**刻意不声明**的：
-声明它会让条目**永久 pending**（插件完全不加载，第 1 个能力的占用行也一起消失），已向上游报告
-[#9425](https://github.com/deepseek-ai/deepseek-harness/discussions/9425)。
+**宿主要求**：`inject = ['systemPrompt', 'tokenMeter', 'std:timer']` —— **三个**。`std:timer` 是 DSH 0.4.0-rc.1
+起的 cordis timer 服务：cordis 4.3 的上下文代理对**未声明注入**的属性读取直接抛错（不是返回 `undefined`），
+旧代码 `typeof ctx.setInterval === 'function'` 的探测本身抛出、又被外层 `catch {}` 吞掉，于是 6 小时一次的
+stale 交接档清扫从未注册（主流程与按需回收不受影响）。现在定时器经 `ctx.interval(sweep, …)` 注册在本插件的
+fiber 上，随卸载/重载自动清理；调度失败会记一条 warn。⚠ 0.5.0 因此要求宿主提供 `std:timer`（DSH ≥ 0.4.0-rc.1）；
+0.3.x 及更老的宿主上这个注入会让条目 pending（整个插件不加载），请留在 0.4.5。
+`compaction` 仍是**刻意不声明**的：声明它会让条目**永久 pending**（插件完全不加载，第 1 个能力的占用行也一起
+消失），已向上游报告 [#9425](https://github.com/deepseek-ai/deepseek-harness/discussions/9425)。
 
 第 3 个能力在折叠时自己按**候选链**去找引擎：`agent.ctx` → `ctx` → 已接线服务，取第一个**真的带
 `compactNow`** 的实现（不是"第一个不是 undefined 的"——对一个本 fiber 没有的服务做属性读取会返回
@@ -354,7 +375,8 @@ runtime-context 快照**字节不变就不会重发**，所以读数按台阶量
 
 ## 兼容性与边界
 
-* 在 **dsh 0.2.0-rc.2** 上实测；只用公开接缝（`systemPrompt.variable/context`、`llm/stream` 瀑布、
+* 在 **dsh 0.2.0-rc.2** 上实测；0.5.0 在 **DSH 0.4.0-rc.1** 上重新装配并 active（`std:timer` 注入可解析）。
+  只用公开接缝（`systemPrompt.variable/context`、`llm/stream` 瀑布、`session/event`、`tools/pre-execute`、
   `tokenMeter` / `sessionProjections` 服务）。唯一例外：节奏估算读宿主的 `agent.phase.{turn,step}`
   实例字段（未文档化）——拿不到时该子句**整段不出现**，行文本退回 0.1.3 的样子，绝不猜一个数。
 * 若某个 agent preset 设置了 `includeRuntimeContext: false`（例如 `liangshen`），运行时会抑制
@@ -376,7 +398,7 @@ runtime-context 快照**字节不变就不会重发**，所以读数按台阶量
 ## 验证
 
 ```sh
-npm test          # 90 项单测：分档/迟滞/量化/自由窗口/折叠定义/空闲折叠与护栏/配置热更新/schema 默认值一致性/节奏估算/降级/摘要改写/形似请求排除/幂等/交接式折叠（提醒、登记、轮末折叠、单次激活、重启恢复、回收、轮末唤醒、命令通道的真实契约与回退）/委派会话的交接档（写文件即登记、折叠判定、折叠后指回、默认关）/客户端设置卡结构/交接提醒走 runtime context 而非消息，以及实时切模式后提醒随模式消失
+npm test          # 101 项单测：分档/迟滞/量化/自由窗口/折叠定义/空闲折叠与护栏/配置热更新/schema 默认值一致性/节奏估算/降级/摘要改写/形似请求排除/幂等/交接式折叠（提醒、登记、轮末折叠、单次激活、重启恢复、回收、轮末唤醒、命令通道的真实契约与回退）/委派会话的交接档（写文件即登记、折叠判定、折叠后指回、默认关）/客户端设置卡结构/交接提醒走 runtime context 而非消息/实时切模式后提醒随模式消失；0.5.0 新增：std:timer 定时清扫（经 ctx.interval 注册且回调真实清扫、无 timer 记 warn）、唤醒的插件通知 source、外部压缩读档指针（发布、重发上限、读到停发、新周期清除、ready 新档优先、无档不指）
 ```
 
 装好后开一个新会话发一条消息，展开该轮的 runtime context 块应看到

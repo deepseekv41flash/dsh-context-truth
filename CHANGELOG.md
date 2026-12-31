@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.5.0
+
+* **修复 DSH 0.4.0-rc.1 上的不兼容：定时的 stale 交接档清扫没有注册。** 根因是 cordis 4.3 的上下文代理——
+  读取一个**未声明注入**的服务属性会直接抛错（不是返回 `undefined`），所以旧代码
+  `if (typeof ctx.setInterval === 'function') ctx.setInterval(sweep, …)` 里的探测本身抛出，被外层
+  `catch {}` 静默吞掉。主流程（提醒、登记、折叠、激活）与按需回收（交发下一份档时回收、每次加载的兜底 sweep）
+  都不受影响，只有 6 小时一次的周期性清扫从此不再注册。
+  修法：`inject` 增加 `std:timer`（DSH 0.4.0-rc.1 的 cordis timer 服务），改为
+  `ctx.interval(sweep, HANDOFF_SWEEP_INTERVAL_MS)`。timer 服务的 mixin 把 `this` 绑到调用方上下文，所以
+  定时器注册在本插件的 fiber 上、随卸载/重载自动 `clearInterval`；调度失败改为记一条 warn，不再假装成功。
+  ⚠ 0.5.0 因此要求宿主提供 `std:timer`（DSH ≥ 0.4.0-rc.1）；更老的宿主上把 `std:timer` 写进 `inject` 会让条目
+  pending，不要拿 0.5.0 配 0.3.x。实机（2026-12-31，0.4.0-rc.1）：重新装配 `applied`，
+  `plugins.summary` 为 failed:0（pending:2 是两个无关旧插件），新实例立刻打出占用分档日志。
+* **外部压缩后的读档指针。** 现场（2026-12-16，session-dbc6228a）：模型从 `deepseek-flash` 切到
+  `openai-codex/gpt-6.3-astra`，宿主在 `agent/pre-step` 按新模型的窗口做了一次 `compaction (model switch)`：
+  当时 551,698 tokens，**低于准备点 617,984**，所以插件从没提醒过；压缩后 153,248。此后两个回合里模型
+  **没有任何一次工具调用读过 `055.handoff.md`**——它只剩一份通用摘要。宿主压力折叠、context-overflow 恢复、
+  手动 `/compact` 同理。
+  现在：订阅 `session/event`，收到**成功的** `compaction/end`（`data.error === undefined`）且不是本插件的
+  折叠（`folding` 为 true 时跳过）、不是委派会话，就记下 `state.external` 并把一条指针放进
+  `context-truth:handoff` 运行时上下文块——`compaction/end` 在下一个请求的快照组装之前触发，所以**压缩后的
+  第一个请求**就带着它：「宿主压缩了本会话（不是交接流程），最近一份交接档仍是完整记录：<路径>。继续前先 read 它。」
+  - 指向哪份：优先 `state.ready`（刚登记、宿主先折了的那份最新档，`foldNo+1`）；否则最近一次已提交折叠的档
+    （`foldNo`）；一份档都没有就不发，并记一次 info 日志。
+  - 重发最多 3 个请求（`HANDOFF_EXTERNAL_REPUBLISH`，事件时首发布计 1，之后 `prepare` 每请求 +1）；
+    `tools/pre-execute` 看到 `read` 命中同一路径即记 `readAt`、立刻停发，下个请求清掉记录；
+    新的准备提醒真的发布（读数又回到准备点以上）或本插件自己的折叠提交时，指针被清除。
+* **唤醒消息改为插件通知（`source.kind` 不再是 `'user'`）。** 以前 `handoffMessage()` 写死
+  `source: { kind: 'user' }`，两条唤醒（准备唤醒、激活唤醒）在会话日志与 UI 里都像用户亲口说的。
+  现在 `source: { kind: 'context-truth', form: 'notice', summary }`：摘要分别是
+  `handoff reminder · write 001.handoff.md` / `handoff fold #1 · read 001.handoff.md`。
+  这是宿主自己的插件（`dsh-tool-jobs`、`dsh-plan-mode`、`dsh-model-selection`、`dsh-subagent`）与
+  `dsh-call-session` 的既有写法——它们的"插件消息"同样是 `followup`/`steer` 投递的 `UserMessage`，
+  区别只在 source。`role` 仍是 `'user'`（能开一轮的 inbox 项只能是 UserMessage）；Web UI 把任何
+  `source.kind !== 'user'` 的 user/message 渲染成「上下文注入」行（标签 `source.kind` + notice 摘要），
+  不再是人形气泡；宿主的"人类输入"路径（pendingSubmissions、steering、prompt history）只认 `kind === 'user'`。
+  模型侧内容不变：正文仍是一行唤醒，完整说明在 runtime context 块里。
+* 测试：**101**（原 90，新增 11 条）。定时清扫经 `ctx.interval` 且回调真的清掉过期档；`ctx.interval` 不可用时记
+  warn 不静默；准备唤醒带 notice source；外部压缩指针发布、重发到上限即停；失败的压缩 / `compaction/start` /
+  委派会话都不触发；自己的折叠不算外部；读到即停、读别处/写同路径不算；新的准备提醒清除指针；`state.ready`
+  存在时指向那份新档；无档可指时只记一次；中英文案与 `normalizeExternal`。
+* 变异：14 个全部被对应测试抓住——去掉 `std:timer` 注入(1 例失败) / 不再调 `ctx.interval`(2) /
+  不过滤失败的 compaction(1) / 不排除自己的折叠(1) / 不排除委派会话(1) / 不优先 ready 新档(1) /
+  取消重发上限(1) / read 检测不记 `readAt`(1) / 新周期不清除 `external`(1) / prepare 不重发(3) /
+  read 检测不比较路径(1) / 无档也设指针(1) / 唤醒退回 `kind:'user'`(2) / 不写 summary(2)。
+  隔离副本逐个改坏再按字节恢复，sha256 与原始一致。
+* 已知边界：外部指针与通知标签只有单测 + 变异证据；0.5.0 在 0.4.0-rc.1 上**实际重新装配并 active**，
+  但还没等到一次真实的折叠或外部压缩来实机演练这两条新行为。
+
 ## 0.4.5
 
 * **模型读过档之后，不再重复"先读档"。** 0.4.4 的重发是为了兜"消息可能被吞"（投递不可观测），但模型一旦真的

@@ -8,7 +8,7 @@ import { apply, internals, name, inject, Config, CONTEXT_NAME, VARIABLE_NAME, HA
 
 const { resolveOptions, readOccupancy, settleBand, quantize, quantizeHeadroom, headroomDisplayStep, render, patchCompactionInstruction, patchCompactionRequest, isCompactionRequest, isTaggedCompactionRequest, messageText, DEFAULT_OPTIONS, DEFAULT_COMPACTION_RULES, PACE_LADDER, median, nextPaceState, samplePace, paceSteps, paceRung, settlePace, paceSentence, tightClause, foldClause, shouldFoldAtIdle, backendIdentity } = internals
 
-const { resolveFoldMode, handoffTrigger, handoffRoot, handoffPathFor, handoffPrepMessage, handoffDelegatePrepMessage, handoffDelegateFoldMessage, handoffWakeMessage, handoffActivationMessage, handoffReapable, sweepHandoffs, handoffFileChars, safeSegment, sessionIdOf, isDelegate, samePath, HANDOFF_TOOL_NAME, HANDOFF_MIN_CHARS, HANDOFF_MAX_AGE_MS, HANDOFF_STATE_FILE } = internals
+const { resolveFoldMode, handoffTrigger, handoffRoot, handoffPathFor, handoffPrepMessage, handoffDelegatePrepMessage, handoffDelegateFoldMessage, handoffWakeMessage, handoffActivationMessage, handoffExternalPointerMessage, normalizeExternal, handoffReapable, sweepHandoffs, handoffFileChars, safeSegment, sessionIdOf, isDelegate, samePath, HANDOFF_TOOL_NAME, HANDOFF_MIN_CHARS, HANDOFF_MAX_AGE_MS, HANDOFF_SWEEP_INTERVAL_MS, HANDOFF_STATE_FILE } = internals
 
 /** A 1M window reserving the DeepSeek adapter's default 256K completion tokens. */
 const WINDOW = 1000000
@@ -99,7 +99,11 @@ function stubContext({ used, meter, projections, compaction, commands, logs, too
       registered.disposers.push(disposer)
       return disposer
     },
-    setInterval: (callback, ms) => {
+    // `std:timer` (cordis's timer service) mixes `interval`/`timeout` into the
+    // context. The stub exposes only `interval`: `ctx.setInterval` is deprecated
+    // and, on a real host, reading any timer property without the `std:timer`
+    // inject throws instead of returning undefined.
+    interval: (callback, ms) => {
       registered.timers.push({ callback, ms })
       return () => {}
     },
@@ -146,7 +150,9 @@ test('exports the cordis plugin shape', () => {
   // A sibling entry's service is reachable only through cordis injection, and both
   // services are declared here: `ctx.get` and `ctx.inject(name, cb)` each came back
   // empty in a live deployment, while `/compact` (declaring its injections) works.
-  assert.deepEqual(inject, ['systemPrompt', 'tokenMeter'])
+  // `std:timer` is declared too: on DSH 0.4.0-rc.1 reading `ctx.setInterval`/`ctx.interval`
+  // without it throws from the context proxy (0.5.0 fix — the sweep timer never registered).
+  assert.deepEqual(inject, ['systemPrompt', 'tokenMeter', 'std:timer'])
   assert.equal(typeof apply, 'function')
 })
 
@@ -1315,6 +1321,44 @@ function scratchRoot(t) {
   return root
 }
 
+/** Fire the host's `session/event` stream at one session (the shape dsh-session emits). */
+function sessionEventOf(registered, session, event) {
+  const listener = registered.listeners['session/event']
+  assert.equal(typeof listener, 'function', 'handoff mode must subscribe to session/event')
+  return listener(session, event)
+}
+
+/**
+ * Seed one session as if fold #foldNo had already committed: its note on disk plus
+ * a `state.json` the plugin hydrates from. Returns the note path.
+ */
+function seedFoldedSession(root, sessionId, foldNo) {
+  const dir = join(root, sessionId)
+  mkdirSync(dir, { recursive: true })
+  const path = handoffPathFor(root, sessionId, foldNo)
+  writeFileSync(path, `# handoff ${foldNo}\n${'x'.repeat(400)}`, 'utf8')
+  writeFileSync(
+    join(dir, HANDOFF_STATE_FILE),
+    JSON.stringify({
+      version: 1,
+      sessionId,
+      foldNo,
+      reminders: 0,
+      reminderTurn: null,
+      ready: null,
+      pending: null,
+      wokenAt: null,
+    }),
+    'utf8',
+  )
+  return path
+}
+
+/** Read one session's persisted handoff state. */
+function readState(root, sessionId) {
+  return JSON.parse(readFileSync(join(root, sessionId, HANDOFF_STATE_FILE), 'utf8'))
+}
+
 test('foldMode: absent means idle, an explicit opt-out or mode wins', () => {
   assert.equal(DEFAULT_OPTIONS.foldMode, 'idle', 'the automatic idle fold is the default')
   assert.equal(resolveOptions({}).foldMode, 'idle')
@@ -1505,7 +1549,13 @@ test('handoff mode folds at the round end and activates exactly one turn', async
   const activation = agent.followed[0].content[0].text
   assert.ok(activation.includes(notePath))
   assert.match(activation, /唯一一次自动激活/)
-  assert.equal(agent.followed[0].source.kind, 'user')
+  // 0.5.0: the wake is a plugin notice, not a human-looking message. `role` stays
+  // 'user' (every waking inbox item is a UserMessage), the SOURCE is what the host's
+  // UI and human-input paths key on: kind 'user' would render it as a human bubble.
+  assert.equal(agent.followed[0].role, 'user')
+  assert.equal(agent.followed[0].source.kind, 'context-truth')
+  assert.equal(agent.followed[0].source.form, 'notice')
+  assert.equal(agent.followed[0].source.summary, 'handoff fold #1 · read 001.handoff.md')
 
   // A second idle boundary activates nothing more, and the fold is not repeated.
   // A real fold drops the reading below the prep point, which is what keeps the
@@ -2342,6 +2392,44 @@ test('the backstop sweep recycles notes older than a week but never a pending on
   assert.equal(existsSync(dir), false, 'a directory nobody has touched for the sweep window goes away')
 })
 
+test('the periodic sweep rides the injected std:timer service and is what actually sweeps', async (t) => {
+  // Regression for DSH 0.4.0-rc.1: the old probe `typeof ctx.setInterval === 'function'`
+  // ran on a context proxy that THROWS for a service that was not injected, so the
+  // probe itself threw and the surrounding catch swallowed it — the timer silently
+  // never registered while every other capability kept working. `inject` now declares
+  // `std:timer` (asserted in the export test) and the callback reaches `ctx.interval`.
+  const root = scratchRoot(t)
+  const { ctx, registered } = stubContext({ used: 100000 })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  await tick()
+  assert.equal(registered.timers.length, 1, 'handoff mode must register the sweep interval')
+  assert.equal(registered.timers[0].ms, HANDOFF_SWEEP_INTERVAL_MS)
+  assert.equal(typeof registered.timers[0].callback, 'function')
+
+  // Only what the timer fires is tested here: the load-time sweep already ran above.
+  const dir = join(root, 'session-timed-stale')
+  mkdirSync(dir, { recursive: true })
+  const stale = join(dir, '001.handoff.md')
+  writeFileSync(stale, 'x'.repeat(300), 'utf8')
+  const old = new Date(Date.now() - HANDOFF_MAX_AGE_MS - 86400000)
+  utimesSync(stale, old, old)
+  registered.timers[0].callback()
+  assert.equal(existsSync(stale), false, 'the registered callback recycles a note older than the max age')
+})
+
+test('a timer service that cannot be reached is logged, not swallowed as a silent success', (t) => {
+  const root = scratchRoot(t)
+  const logs = []
+  const { ctx, registered } = stubContext({ used: 100000, logs })
+  delete ctx.interval
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  assert.equal(registered.timers.length, 0)
+  assert.ok(
+    logs.some((entry) => entry[0] === 'warn' && String(entry[1]).includes('could not schedule the periodic handoff sweep')),
+    'a missing timer capability must leave a warn line instead of vanishing',
+  )
+})
+
 test('handoff_ready refuses everything it cannot honour', async (t) => {
   const root = scratchRoot(t)
   const agent = handoffAgent(handoffSession('session-refuse'))
@@ -2491,4 +2579,253 @@ test('prep reminders are one per turn and capped per cycle', async (t) => {
   assert.doesNotMatch(handoffBlock(registered, agent), /handoff fold · prepare/, 'the budget stops the nagging')
   assert.equal(agent.injected.length, 0, 'the reminder never travels as a user message')
   assert.ok(logs.some(([, message]) => String(message).includes('reminder budget spent')))
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.0 · wakes are plugin notices (source: context-truth / notice / summary)
+// ---------------------------------------------------------------------------
+
+test('the prep-reminder wake is a plugin notice, not a user-looking message', async (t) => {
+  // dsh-call-session's "plugin message" is the same UserMessage transport with a
+  // non-'user' source; host plugins (tool-jobs, plan-mode, model-selection) do the
+  // same with `createUserMessage({ source: { kind, form: 'notice', summary } })`.
+  // Before 0.5.0 the wake carried `source: { kind: 'user' }` and the UI showed it
+  // as if the human had typed it.
+  const root = scratchRoot(t)
+  const { meter } = movableMeter(600000)
+  const agent = handoffAgent(handoffSession('session-wake-tag'))
+  const { ctx, registered } = stubContext({ meter, compaction: { compactNow: () => Promise.resolve({}) } })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+
+  await requestStep(registered, agent, 1, 1)
+  await idleBoundary(registered, agent)
+  assert.equal(agent.followed.length, 1, 'the reminder wakes the round')
+  const wake = agent.followed[0]
+  assert.equal(wake.role, 'user', 'every waking inbox item is a UserMessage')
+  assert.equal(wake.source.kind, 'context-truth', 'not kind:user — the UI must render a plugin notice')
+  assert.equal(wake.source.form, 'notice')
+  assert.equal(wake.source.summary, 'handoff reminder · write 001.handoff.md')
+  assert.match(wake.content[0].text, /\[handoff fold · wake\]/, 'the one-line wake text is unchanged')
+})
+
+// ---------------------------------------------------------------------------
+// 0.5.0 · external compaction → read the latest handoff note
+// ---------------------------------------------------------------------------
+
+test('an external compaction points the next requests at the latest note, then stops at the cap', async (t) => {
+  const root = scratchRoot(t)
+  const { meter } = movableMeter(100000) // far below the prep point, as after a real compaction
+  const logs = []
+  const session = handoffSession('session-external')
+  const agent = handoffAgent(session)
+  const { ctx, registered } = stubContext({ meter, logs, compaction: { compactNow: () => Promise.resolve({}) } })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  const notePath = seedFoldedSession(root, 'session-external', 1)
+
+  // The host closes a compaction transaction the plugin did not start (model switch,
+  // pressure, overflow recovery or a human /compact all end the same way).
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-model-switch', turn: 7 } })
+
+  // The pointer is already in the channel: compaction/end fires before the next snapshot.
+  const first = handoffBlock(registered, agent)
+  assert.ok(first.includes(notePath), 'the pointer names the latest note')
+  assert.match(first, /external compaction/)
+  assert.match(first, /fold #1/)
+  assert.ok(logs.some(([, message]) => String(message).includes('compacted outside the handoff protocol')))
+  let state = readState(root, 'session-external')
+  assert.equal(state.external.path, notePath)
+  assert.equal(state.external.published, 1)
+  assert.equal(state.foldNo, 1, 'a foreign compaction is not one of our folds — the numbering stays')
+
+  // It is re-published for the following requests, capped at 3 in total.
+  await requestStep(registered, agent, 2, 1)
+  assert.ok(handoffBlock(registered, agent).includes(notePath))
+  assert.equal(readState(root, 'session-external').external.published, 2)
+  await requestStep(registered, agent, 2, 2)
+  assert.ok(handoffBlock(registered, agent).includes(notePath))
+  assert.equal(readState(root, 'session-external').external.published, 3)
+  await requestStep(registered, agent, 2, 3)
+  assert.equal(handoffBlock(registered, agent), '', 'after the cap the pointer goes quiet')
+  assert.equal(readState(root, 'session-external').external.published, 3)
+})
+
+test('a failed compaction, a start event and a delegate never raise the pointer', async (t) => {
+  const root = scratchRoot(t)
+  const logs = []
+  const session = handoffSession('session-ext-guards')
+  const agent = handoffAgent(session)
+  const { ctx, registered } = stubContext({ meter: movableMeter(100000).meter, logs })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  seedFoldedSession(root, 'session-ext-guards', 1)
+
+  // `compaction/start` is not a completed fold; a failed close carries `error`.
+  sessionEventOf(registered, session, { type: 'compaction/start', data: { compactionId: 'c1' } })
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'c1', error: { message: 'summarizer failed' } } })
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'c2', error: 'plain failure' } })
+  assert.equal(handoffBlock(registered, agent), '', 'no pointer for a compaction that did not complete')
+  assert.equal(readState(root, 'session-ext-guards').external ?? null, null)
+
+  // A delegate has no root notes; even a real foreign compaction is not pointed at one.
+  // Give it a note and a folded state so the guard itself — not the no-note branch —
+  // is what keeps the pointer away.
+  const child = handoffSession('session-ext-child', { depth: 1 })
+  seedFoldedSession(root, 'session-ext-child', 1)
+  const childAgent = handoffAgent(child)
+  sessionEventOf(registered, child, { type: 'compaction/end', data: { compactionId: 'c3' } })
+  assert.equal(handoffBlock(registered, childAgent), '', 'a delegate is never given a pointer')
+  assert.equal(readState(root, 'session-ext-child').external ?? null, null, 'and its state is left untouched')
+})
+
+test('our own handoff fold emits compaction/end too — it must not be read as external', async (t) => {
+  const root = scratchRoot(t)
+  const { meter } = movableMeter(600000)
+  const logs = []
+  const session = handoffSession('session-own-fold')
+  const agent = handoffAgent(session)
+  let registered
+  const stub = stubContext({
+    meter,
+    logs,
+    compaction: {
+      compactNow: () => {
+        // The real engine appends compaction/end synchronously inside the fold call.
+        sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'own-fold', turn: 1 } })
+        return Promise.resolve({ shadowedSeqs: [1], summarySeq: 2 })
+      },
+    },
+  })
+  registered = stub.registered
+  apply(stub.ctx, { foldMode: 'handoff', handoffDir: root })
+  const notePath = handoffPathFor(root, 'session-own-fold', 1)
+  mkdirSync(join(root, 'session-own-fold'), { recursive: true })
+  writeFileSync(notePath, `# note\n${'x'.repeat(400)}`, 'utf8')
+  await requestStep(registered, agent, 1)
+  registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME).execute({}, { agent })
+  await idleBoundary(registered, agent)
+
+  const state = readState(root, 'session-own-fold')
+  assert.equal(state.foldNo, 1, 'the fold committed')
+  assert.equal(state.external, null, 'our own fold is not an external compaction')
+  assert.ok(!logs.some(([, message]) => String(message).includes('compacted outside the handoff protocol')))
+  assert.doesNotMatch(handoffBlock(registered, agent), /external compaction/, 'the activation block owns the request, not a pointer')
+})
+
+test('reading the pointed note retires the pointer; reading elsewhere or writing it does not', async (t) => {
+  const root = scratchRoot(t)
+  const logs = []
+  const session = handoffSession('session-ext-read')
+  const agent = handoffAgent(session)
+  const { ctx, registered } = stubContext({ meter: movableMeter(100000).meter, logs })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  const notePath = seedFoldedSession(root, 'session-ext-read', 1)
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-read' } })
+
+  const hook = registered.listeners['tools/pre-execute']
+  assert.equal(typeof hook, 'function')
+  hook({ agent, name: 'read', arguments: { file_path: join(root, 'unrelated.md') } }, () => 'allow')
+  hook({ agent, name: 'write', arguments: { file_path: notePath, content: 'x' } }, () => 'allow')
+  assert.equal(readState(root, 'session-ext-read').external.readAt, null, 'only a read of that path counts')
+  await requestStep(registered, agent, 2, 1)
+  assert.ok(handoffBlock(registered, agent).includes(notePath), 'without a read the pointer keeps its place')
+  assert.equal(readState(root, 'session-ext-read').external.published, 2)
+
+  const seen = []
+  const decision = hook({ agent, name: 'read', arguments: { file_path: notePath } }, () => {
+    seen.push('next')
+    return 'allow'
+  })
+  assert.equal(decision, 'allow', 'the hook must not change the decision')
+  assert.deepEqual(seen, ['next'], 'and must always continue the call')
+  assert.ok(readState(root, 'session-ext-read').external.readAt > 0, 'the read is recorded on the pointer')
+  assert.ok(
+    logs.some((entry) => entry[0] === 'info' && String(entry[1]).includes('external-compaction pointer for %s was read') && entry.includes('session-ext-read')),
+    'the retirement is logged with the session id',
+  )
+
+  await requestStep(registered, agent, 2, 2)
+  assert.equal(handoffBlock(registered, agent), '', 'a pointer that has been read is not repeated')
+  assert.equal(readState(root, 'session-ext-read').external, null, 'and the record is tidied away')
+})
+
+test('a fresh prep reminder supersedes the pointer and clears it', async (t) => {
+  const root = scratchRoot(t)
+  const { box, meter } = movableMeter(100000)
+  const session = handoffSession('session-ext-supersede')
+  const agent = handoffAgent(session)
+  const { ctx, registered } = stubContext({ meter })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  seedFoldedSession(root, 'session-ext-supersede', 1)
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-supersede' } })
+  assert.match(handoffBlock(registered, agent), /external compaction/)
+
+  // The reading climbs back over the prep point: the normal cycle takes the request.
+  box.used = 600000
+  await requestStep(registered, agent, 3, 1)
+  const block = handoffBlock(registered, agent)
+  assert.match(block, /handoff fold · prepare/, 'the fresh reminder owns the request')
+  assert.ok(block.includes(handoffPathFor(root, 'session-ext-supersede', 2)))
+  assert.doesNotMatch(block, /external compaction/)
+  assert.equal(readState(root, 'session-ext-supersede').external, null, 'the pointer is cleared once a new cycle begins')
+})
+
+test('a compaction that lands while a note is registered points at that fresh note', async (t) => {
+  const root = scratchRoot(t)
+  const session = handoffSession('session-ext-ready')
+  const agent = handoffAgent(session)
+  const logs = []
+  const { ctx, registered } = stubContext({ meter: movableMeter(100000).meter, logs })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  seedFoldedSession(root, 'session-ext-ready', 1)
+  const fresh = handoffPathFor(root, 'session-ext-ready', 2)
+  writeFileSync(fresh, `# next\n${'y'.repeat(400)}`, 'utf8')
+  registered.tools.find((definition) => definition.name === HANDOFF_TOOL_NAME).execute({ path: fresh }, { agent })
+  assert.equal(readState(root, 'session-ext-ready').ready.path, fresh)
+
+  // The host compacts before the round-end fold runs.
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-during-ready' } })
+  assert.equal(readState(root, 'session-ext-ready').external.path, fresh, 'the freshest note wins over the older committed one')
+  assert.match(handoffBlock(registered, agent), /fold #2/)
+
+  // Round end: the reading collapsed, so the existing "folded by something else"
+  // branch releases the registration instead of folding.
+  await idleBoundary(registered, agent)
+  const state = readState(root, 'session-ext-ready')
+  assert.equal(state.foldNo, 1, 'no fold of ours was committed')
+  assert.equal(state.ready, null, 'the registration was released as unused')
+  assert.equal(state.external.path, fresh, 'but the pointer to the fresh note survives the release')
+  assert.ok(logs.some(([, message]) => String(message).includes('folded by something else')))
+
+  await requestStep(registered, agent, 4, 1)
+  assert.ok(handoffBlock(registered, agent).includes(fresh), 'the next request still points at the fresh note')
+  assert.match(handoffBlock(registered, agent), /external compaction/)
+})
+
+test('a session with no handoff note gets no pointer, and the reason is logged once', (t) => {
+  const root = scratchRoot(t)
+  const logs = []
+  const session = handoffSession('session-ext-empty')
+  const { ctx, registered } = stubContext({ meter: movableMeter(100000).meter, logs })
+  apply(ctx, { foldMode: 'handoff', handoffDir: root })
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-empty' } })
+  assert.equal(logs.filter(([, message]) => String(message).includes('no handoff note to point at')).length, 1)
+  // A second compaction does not repeat the note-once line, and nothing is pointed at.
+  sessionEventOf(registered, session, { type: 'compaction/end', data: { compactionId: 'cmp-empty-2' } })
+  assert.equal(logs.filter(([, message]) => String(message).includes('no handoff note to point at')).length, 1)
+  assert.equal(existsSync(join(root, 'session-ext-empty', HANDOFF_STATE_FILE)), false)
+})
+
+test('the external-compaction pointer is localized and names the path in both languages', () => {
+  const path = join(tmpdir(), 'h', '001.handoff.md')
+  const en = handoffExternalPointerMessage({ path, foldNo: 55, options: resolveOptions({}) })
+  assert.ok(en.includes(path))
+  assert.match(en, /external compaction/)
+  assert.match(en, /fold #55/)
+  assert.match(en, /read it first/i)
+  const zh = handoffExternalPointerMessage({ path, foldNo: 0, options: resolveOptions({ language: 'zh' }) })
+  assert.ok(zh.includes(path))
+  assert.match(zh, /外部压缩/)
+  assert.doesNotMatch(zh, /第 0 次/, 'no fold number is invented when there is none')
+  assert.equal(normalizeExternal(null), null)
+  assert.equal(normalizeExternal({ path: '' }), null)
+  assert.deepEqual(normalizeExternal({ path: 'x' }), { path: 'x', foldNo: 0, at: 0, published: 0, readAt: null })
 })
